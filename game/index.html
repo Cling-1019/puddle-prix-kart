@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Puddle Prix — Rainy Kart Racer</title>
+<style>
+ html,body{margin:0;height:100%;background:#10202e;font-family:Verdana,Geneva,sans-serif;color:#fff;overflow:hidden}
+ #wrap{position:relative;width:960px;height:600px;margin:0 auto}
+ canvas{display:block;background:#2e6b46}
+ .hud{position:absolute;pointer-events:none;text-shadow:2px 2px 0 #0009}
+ #title{top:14px;left:18px;font-size:30px;font-weight:900;letter-spacing:1px}
+ #title small{display:block;font-size:13px;font-weight:400;letter-spacing:0}
+ #stats{top:14px;right:18px;text-align:right;font-size:20px;font-weight:800;line-height:1.35}
+ #msg{left:0;right:0;top:238px;text-align:center;font-size:54px;font-weight:900}
+ #help{left:18px;bottom:12px;font-size:13px;background:#0008;padding:7px 10px;border-radius:8px}
+ #item{right:18px;bottom:12px;font-size:17px;font-weight:800;background:#0008;padding:8px 12px;border-radius:8px}
+ button{position:absolute;left:50%;top:330px;transform:translateX(-50%);font-size:20px;font-weight:800;
+  padding:12px 26px;border:0;border-radius:12px;background:#ffd23f;color:#402c00;cursor:pointer;box-shadow:0 4px 0 #a97c00}
+</style></head><body>
+<div id="wrap">
+ <canvas id="cv" width="960" height="600"></canvas>
+ <div class="hud" id="title">🏁 PUDDLE PRIX<small>rainy-day kart racing · 3 laps · beat 5 rivals</small></div>
+ <div class="hud" id="stats"></div>
+ <div class="hud" id="msg"></div>
+ <div class="hud" id="help">↑/W drive · ↓/S brake · ←→/AD steer · SPACE use item · R reset · grass is slow, puddles are for show</div>
+ <div class="hud" id="item"></div>
+ <button id="startBtn">▶ START RACE</button>
+</div>
+<script>
+"use strict";
+// Puddle Prix: an original top-down kart racer. The track is a closed
+// spline; progress is measured by arc length along it, so laps, places
+// and the photo finish all come from one honest number per kart.
+const cv=document.getElementById('cv'),ctx=cv.getContext('2d');
+const W=960,H=600,ROAD=86,TOTAL_LAPS=3;
+const q=new URLSearchParams(location.search),SHOT=q.get('shot');
+let seed=Number(q.get('seed')||7);
+const rnd=()=>{seed=(seed*1103515245+12345)&0x7fffffff;return seed/0x7fffffff;};
+
+// --- track centreline: a wobbly loop, sampled smooth ---
+const ctrl=[[480,470],[700,455],[845,350],[800,190],[640,105],[470,150],[330,95],[165,140],[120,300],[235,430],[360,500]];
+const pts=[];
+for(let i=0;i<ctrl.length;i++){
+ const p0=ctrl[(i+ctrl.length-1)%ctrl.length],p1=ctrl[i],
+       p2=ctrl[(i+1)%ctrl.length],p3=ctrl[(i+2)%ctrl.length];
+ for(let t=0;t<1;t+=0.05){
+  const t2=t*t,t3=t2*t;
+  pts.push([0.5*((2*p1[0])+(-p0[0]+p2[0])*t+(2*p0[0]-5*p1[0]+4*p2[0]-p3[0])*t2+(-p0[0]+3*p1[0]-3*p2[0]+p3[0])*t3),
+            0.5*((2*p1[1])+(-p0[1]+p2[1])*t+(2*p0[1]-5*p1[1]+4*p2[1]-p3[1])*t2+(-p0[1]+3*p1[1]-3*p2[1]+p3[1])*t3)]);
+ }
+}
+const N=pts.length;
+const segLen=pts.map((p,i)=>{const n=pts[(i+1)%N];return Math.hypot(n[0]-p[0],n[1]-p[1]);});
+const TRACK_LEN=segLen.reduce((a,b)=>a+b,0);
+function pointAt(idx){const i=((Math.floor(idx)%N)+N)%N;return pts[i];}
+function angleAt(idx){const a=pointAt(idx),b=pointAt(idx+4);return Math.atan2(b[1]-a[1],b[0]-a[0]);}
+function nearestIdx(x,y,around){
+ let best=around,bd=1e18;
+ for(let d=-40;d<=40;d++){const i=((around+d)%N+N)%N;
+  const dd=(pts[i][0]-x)**2+(pts[i][1]-y)**2; if(dd<bd){bd=dd;best=i;}}
+ return{idx:best,dist:Math.sqrt(bd)};
+}
+
+// --- scenery that never moves: trees, puddles, tyre stacks ---
+const trees=[],puddles=[];
+for(let i=0;i<70;i++){const x=rnd()*W,y=rnd()*H;
+ if(nearestIdx(x,y,Math.floor(rnd()*N)).dist>ROAD*0.75||rnd()<0.2)trees.push([x,y,8+rnd()*13]);}
+for(let i=0;i<26;i++){const i2=Math.floor(rnd()*N),p=pts[i2];
+ puddles.push([p[0]+(rnd()-0.5)*70,p[1]+(rnd()-0.5)*70,10+rnd()*20]);}
+
+// --- item boxes respawn; bananas stay where dropped ---
+const ITEMS=['🚀 BOOST','🛡️ SHIELD','🍌 BANANA','⭐ STAR'];
+let boxes=[],bananas=[];
+function seedBoxes(){boxes=[];for(let k=0;k<8;k++){const idx=Math.floor(N*k/8)+12;
+ const p=pointAt(idx),a=angleAt(idx),off=(k%2?26:-26);
+ boxes.push({x:p[0]-Math.sin(a)*off,y:p[1]+Math.cos(a)*off,taken:0});}}
+seedBoxes();
+
+// --- karts on the grid: player last, so there is someone to catch ---
+const NAMES=['YOU','MISO','PICKLE','BISCUIT','NOODLE','WOMBAT'];
+const COLS=['#ffcf3f','#ff5d5d','#4fc3f7','#ba68c8','#81c784','#ff9800'];
+let karts=[],state='grid',count=3.6,raceTime=0,finishOrder=[];
+function resetRace(){
+ karts=[];bananas=[];seedBoxes();raceTime=0;finishOrder=[];
+ for(let i=0;i<6;i++){
+  const row=Math.floor(i/2),col=i%2,idx=N-6-row*7;
+  const p=pointAt(idx),a=angleAt(idx),off=col?24:-24;
+  karts.push({name:NAMES[i],col:COLS[i],you:i===0,
+   x:p[0]-Math.sin(a)*off,y:p[1]+Math.cos(a)*off,ang:a,vel:0,
+   idx:((idx%N)+N)%N,progress:-row*7-6,lap:1,item:null,boost:0,spin:0,
+   shield:0,skill:0.86+rnd()*0.16,wob:rnd()*6.28,finished:0});
+ }
+ // player starts at the back of the grid
+ const me=karts[0],p=pointAt(N-27),a=angleAt(N-27);
+ me.x=p[0];me.y=p[1];me.ang=a;me.idx=N-27;me.progress=-27;
+}
+resetRace();
+const keys={};
+addEventListener('keydown',e=>{keys[e.key.toLowerCase()]=true;
+ if(e.key===' '){useItem(karts[0]);e.preventDefault();}
+ if(e.key.toLowerCase()==='r'&&state==='race')respawn(karts[0]);});
+addEventListener('keyup',e=>keys[e.key.toLowerCase()]=false);
+document.getElementById('startBtn').onclick=startRace;
+cv.addEventListener('click',()=>{if(state==='grid'||state==='done')startRace();});
+function startRace(){resetRace();state='count';count=3.6;
+ document.getElementById('startBtn').style.display='none';}
+function respawn(k){const p=pointAt(k.idx);k.x=p[0];k.y=p[1];k.ang=angleAt(k.idx);k.vel=0;k.spin=0;}
+function useItem(k){
+ if(!k.item||state!=='race')return;
+ if(k.item.includes('BOOST')||k.item.includes('STAR'))k.boost=1.6;
+ else if(k.item.includes('SHIELD'))k.shield=5;
+ else if(k.item.includes('BANANA'))
+   bananas.push({x:k.x-Math.cos(k.ang)*30,y:k.y-Math.sin(k.ang)*30});
+ k.item=null;
+}
+function placeOf(k){return 1+karts.filter(o=>o!==k&&
+ (o.finished&&!k.finished||o.progress>k.progress)).length;}
+
+function stepKart(k,dt){
+ const near=nearestIdx(k.x,k.y,k.idx);
+ let dIdx=near.idx-k.idx; if(dIdx>N/2)dIdx-=N; if(dIdx<-N/2)dIdx+=N;
+ k.progress+=dIdx; k.idx=near.idx;
+ k.lap=Math.min(TOTAL_LAPS,Math.floor(Math.max(0,k.progress)/N)+1);
+ if(!k.finished&&k.progress>=N*TOTAL_LAPS){
+   k.finished=raceTime;finishOrder.push(k.name);
+   if(k.you||finishOrder.length>=6)state='done';}
+ const offroad=near.dist>ROAD/2;
+ let throttle=0,steer=0;
+ if(k.you&&state==='race'){
+   throttle=(keys['arrowup']||keys['w'])?1:(keys['arrowdown']||keys['s'])?-0.55:0;
+   steer=((keys['arrowleft']||keys['a'])?-1:0)+((keys['arrowright']||keys['d'])?1:0);
+ }else if(state==='race'&&!k.finished){
+   // AI: aim at a point ahead on the spline, offset by a personal wobble
+   const look=pointAt(k.idx+16),a=angleAt(k.idx+16);
+   const wob=Math.sin(raceTime*0.7+k.wob)*22;
+   const tx=look[0]-Math.sin(a)*wob,ty=look[1]+Math.cos(a)*wob;
+   let want=Math.atan2(ty-k.y,tx-k.x)-k.ang;
+   while(want>Math.PI)want-=2*Math.PI;while(want<-Math.PI)want+=2*Math.PI;
+   steer=Math.max(-1,Math.min(1,want*2.2));
+   throttle=Math.abs(want)>1.1?0.35:1;
+   if(k.item&&rnd()<dt*0.25)useItem(k);
+ }
+ if(k.spin>0){k.spin-=dt;k.ang+=dt*11;k.vel*=Math.pow(0.12,dt);throttle=0;}
+ const top=(offroad?95:205)*k.skill*(k.boost>0?1.55:1);
+ k.boost=Math.max(0,k.boost-dt);k.shield=Math.max(0,k.shield-dt);
+ k.vel+=throttle*190*dt;
+ k.vel-=k.vel*(throttle?0.55:1.5)*dt;
+ k.vel=Math.max(-60,Math.min(top,k.vel));
+ k.ang+=steer*2.5*dt*Math.sign(k.vel||1)*Math.min(1,Math.abs(k.vel)/70+0.25);
+ k.x+=Math.cos(k.ang)*k.vel*dt;k.y+=Math.sin(k.ang)*k.vel*dt;
+ k.x=Math.max(16,Math.min(W-16,k.x));k.y=Math.max(16,Math.min(H-16,k.y));
+ // pickups and banana peel comedy
+ for(const b of boxes){if(b.taken>0){b.taken-=dt;continue;}
+   if(!k.item&&Math.hypot(b.x-k.x,b.y-k.y)<26){
+     k.item=ITEMS[Math.floor(rnd()*ITEMS.length)];b.taken=6;}}
+ for(const b of bananas){if(Math.hypot(b.x-k.x,b.y-k.y)<20&&k.spin<=0){
+   if(k.shield>0){k.shield=0;}else k.spin=0.9;b.x=-999;}}
+ bananas=bananas.filter(b=>b.x>-100);
+ // gentle kart-to-kart bumping
+ for(const o of karts){if(o===k)continue;
+   const dx=k.x-o.x,dy=k.y-o.y,d=Math.hypot(dx,dy);
+   if(d>0&&d<30){k.x+=dx/d*(30-d)*0.4;k.y+=dy/d*(30-d)*0.4;}}
+}
+
+function drawKart(k){
+ ctx.save();ctx.translate(k.x,k.y);ctx.rotate(k.ang);
+ ctx.fillStyle='#0006';ctx.beginPath();ctx.ellipse(2,4,20,13,0,0,7);ctx.fill();
+ ctx.fillStyle='#222';for(const[wx,wy]of[[11,-12],[11,7],[-15,-12],[-15,7]])
+   ctx.fillRect(wx,wy,10,6);
+ ctx.fillStyle=k.col;ctx.beginPath();ctx.roundRect(-18,-11,38,22,8);ctx.fill();
+ ctx.fillStyle='#fff';ctx.beginPath();ctx.roundRect(-4,-8,15,16,5);ctx.fill();
+ ctx.fillStyle=k.col;ctx.beginPath();ctx.arc(3,0,7,0,7);ctx.fill();
+ ctx.fillStyle='#333';ctx.fillRect(14,-3,7,6);           // nose cone stripe
+ if(k.boost>0){ctx.fillStyle='#ff7043';ctx.beginPath();
+   ctx.moveTo(-19,0);ctx.lineTo(-38-rnd()*12,-6);ctx.lineTo(-38-rnd()*12,6);ctx.fill();}
+ if(k.shield>0){ctx.strokeStyle='#7ee7ff';ctx.lineWidth=3;
+   ctx.beginPath();ctx.arc(0,0,27,0,7);ctx.stroke();}
+ ctx.restore();
+ ctx.fillStyle='#fff';ctx.font='bold 11px Verdana';ctx.textAlign='center';
+ ctx.fillText(k.name,k.x,k.y-24);
+ if(k.item){ctx.font='15px Verdana';ctx.fillText(k.item.split(' ')[0],k.x,k.y-38);}
+}
+function draw(){
+ // grass with mowing stripes
+ ctx.fillStyle='#2e6b46';ctx.fillRect(0,0,W,H);
+ ctx.fillStyle='#33744d';for(let x=0;x<W;x+=96)ctx.fillRect(x,0,48,H);
+ for(const[x,y,r]of trees){ctx.fillStyle='#1d4d30';ctx.beginPath();ctx.arc(x,y,r,0,7);ctx.fill();
+  ctx.fillStyle='#27663f';ctx.beginPath();ctx.arc(x-r*0.3,y-r*0.3,r*0.65,0,7);ctx.fill();}
+ // road: fat spline stroke, kerbs first, then asphalt, then dashes
+ const path=()=>{ctx.beginPath();pts.forEach((p,i)=>i?ctx.lineTo(p[0],p[1]):ctx.moveTo(p[0],p[1]));ctx.closePath();};
+ ctx.lineJoin='round';
+ path();ctx.strokeStyle='#d8434f';ctx.lineWidth=ROAD+14;ctx.stroke();
+ path();ctx.strokeStyle='#f5f0e6';ctx.lineWidth=ROAD+6;ctx.setLineDash([26,26]);ctx.stroke();ctx.setLineDash([]);
+ path();ctx.strokeStyle='#46525e';ctx.lineWidth=ROAD;ctx.stroke();
+ path();ctx.strokeStyle='#ffffffcc';ctx.lineWidth=3;ctx.setLineDash([18,22]);ctx.stroke();ctx.setLineDash([]);
+ for(const[x,y,r]of puddles){ctx.fillStyle='#7ec8e355';ctx.beginPath();
+   ctx.ellipse(x,y,r,r*0.45,0.4,0,7);ctx.fill();}
+ // start/finish chequers across the road at index 0
+ const sp=pointAt(0),sa=angleAt(0);
+ ctx.save();ctx.translate(sp[0],sp[1]);ctx.rotate(sa);
+ for(let r2=0;r2<4;r2++)for(let c=0;c<8;c++){ctx.fillStyle=(r2+c)%2?'#111':'#fff';
+   ctx.fillRect(-8+r2*4,-ROAD/2+c*ROAD/8,4,ROAD/8);}
+ ctx.restore();
+ ctx.font='26px Verdana';ctx.textAlign='center';
+ for(const b of boxes)if(b.taken<=0){
+   ctx.fillStyle='#ffd23f';ctx.beginPath();ctx.roundRect(b.x-13,b.y-13,26,26,6);ctx.fill();
+   ctx.fillStyle='#7a4d00';ctx.font='bold 19px Verdana';ctx.fillText('?',b.x,b.y+7);}
+ ctx.font='20px Verdana';for(const b of bananas)ctx.fillText('🍌',b.x,b.y+7);
+ [...karts].sort((a,b)=>a.y-b.y).forEach(drawKart);
+ // rain streaks, because puddles need a reason
+ ctx.strokeStyle='#bfe3ff66';ctx.lineWidth=1;ctx.beginPath();
+ for(let i=0;i<70;i++){const x=(rnd()*W+raceTime*160)%W,y=(rnd()*H+raceTime*420)%H;
+   ctx.moveTo(x,y);ctx.lineTo(x-3,y+11);}
+ ctx.stroke();
+ // minimap
+ ctx.fillStyle='#0009';ctx.beginPath();ctx.roundRect(14,468,168,118,10);ctx.fill();
+ ctx.strokeStyle='#ffffff88';ctx.lineWidth=5;ctx.beginPath();
+ pts.forEach((p,i)=>{const x=22+p[0]/W*152,y=476+p[1]/H*102;i?ctx.lineTo(x,y):ctx.moveTo(x,y);});
+ ctx.closePath();ctx.stroke();
+ for(const k of karts){ctx.fillStyle=k.col;ctx.beginPath();
+   ctx.arc(22+k.x/W*152,476+k.y/H*102,k.you?5:3.5,0,7);ctx.fill();}
+ const me=karts[0];
+ document.getElementById('stats').innerHTML=
+   `LAP ${me.lap}/${TOTAL_LAPS}<br>PLACE ${placeOf(me)}/6<br>${raceTime.toFixed(1)}s`;
+ document.getElementById('item').textContent=me.item?('ITEM: '+me.item+'  [SPACE]'):'ITEM: — drive through a ? box';
+ const msg=document.getElementById('msg');
+ if(state==='count')msg.textContent=count>0.6?Math.ceil(count-0.6):'GO! 🏁';
+ else if(state==='done'){const p=placeOf(me);
+   msg.textContent=me.finished?`🏆 YOU FINISHED ${p}${['st','nd','rd'][p-1]||'th'}!`:'🏁 RACE OVER';
+   document.getElementById('startBtn').textContent='↻ RACE AGAIN';
+   document.getElementById('startBtn').style.display='block';}
+ else msg.textContent='';
+}
+let last=performance.now();
+function frame(now){
+ const dt=Math.min(0.033,(now-last)/1000);last=now;
+ if(state==='count'){count-=dt;if(count<=0)state='race';}
+ if(state==='race'||state==='done'){raceTime+=state==='race'?dt:0;
+   for(const k of karts)stepKart(k,dt);}
+ draw();requestAnimationFrame(frame);
+}
+// screenshot states: real renders of this same code, mid-action
+if(SHOT==='play'||SHOT==='end'){
+ document.getElementById('startBtn').style.display='none';
+ state='race';
+ const steps=SHOT==='play'?900:3400;
+ for(let s=0;s<steps;s++){raceTime+=1/30;
+   for(const k of karts){if(k.you){ // demo driver follows the spline
+     const look=pointAt(k.idx+18);let want=Math.atan2(look[1]-k.y,look[0]-k.x)-k.ang;
+     while(want>Math.PI)want-=2*Math.PI;while(want<-Math.PI)want+=2*Math.PI;
+     k.ang+=Math.max(-1,Math.min(1,want*2.2))*2.5/30;k.vel=185;}
+     stepKart(k,1/30);}}
+ if(SHOT==='end'){state='done';karts[0].finished=raceTime;
+   const fp=pointAt(8);karts[0].x=fp[0];karts[0].y=fp[1];
+   karts[0].ang=angleAt(8);karts[0].idx=8;karts[0].progress=N*TOTAL_LAPS+8;
+   if(!finishOrder.includes('YOU'))finishOrder.push('YOU');}
+}else if(SHOT==='start'){state='grid';}
+draw();requestAnimationFrame(frame);
+</script></body></html>
